@@ -352,7 +352,7 @@ pub async fn process_job(conn: &Connection, job: &DerivationJob, config: &ModelC
                 let pattern_type = args["pattern_type"].as_str().unwrap_or("literal");
                 let direction = args["direction"].as_str().unwrap_or("avoid");
                 let category = args["category"].as_str().unwrap_or("style");
-                el::add_pattern(conn, None, rule, pattern, pattern_type, direction, category, None, None)?;
+                el::add_pattern(conn, None, rule, pattern, pattern_type, direction, category, None, None, &[])?;
                 executed += 1;
             }
             "add_feedback" => {

@@ -1,6 +1,8 @@
 # Pix Agent
 .pi/
 .pi-lens/
+.fastembed_cache
+
 
 
 # Added by cargo

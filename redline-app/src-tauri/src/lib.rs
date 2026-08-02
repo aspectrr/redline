@@ -2,7 +2,7 @@
 // own connection (cheap for a local SQLite file; WAL lets the CLI and UI share).
 
 use redline as el;
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 
 type CmdResult<T> = Result<T, String>;
 
@@ -148,11 +148,12 @@ fn list_patterns() -> CmdResult<Vec<el::Pattern>> {
 fn add_pattern(
     rule: String, pattern: String, pattern_type: String, direction: String, category: String,
     lesson_id: Option<i64>, before_text: Option<String>, after_text: Option<String>,
+    tags: Option<Vec<String>>,
 ) -> CmdResult<i64> {
     let c = conn()?;
     s(el::add_pattern(
         &c, lesson_id, &rule, &pattern, &pattern_type, &direction, &category,
-        before_text.as_deref(), after_text.as_deref(),
+        before_text.as_deref(), after_text.as_deref(), tags.as_deref().unwrap_or(&[]),
     ))
 }
 
@@ -188,7 +189,163 @@ fn analyze_pair(pair_id: i64) -> CmdResult<Option<serde_json::Value>> {
 }
 
 use notify_debouncer_mini::{new_debouncer, DebounceEventResult};
+use serde::Serialize;
+use std::fs;
+use std::path::PathBuf;
 use std::time::Duration;
+
+// ---------- binary installation ----------
+
+/// The stable path where the CLI binary lives after install.
+/// MCP configs and the skill reference this path.
+fn stable_bin_path() -> PathBuf {
+    el::config_dir().join("bin").join("redline")
+}
+
+/// Find the bundled sidecar binary in the app resources.
+/// Tauri places externalBin binaries in the resource directory with the
+/// target-triple suffix: redline-aarch64-apple-darwin
+fn find_bundled_binary(app: &tauri::AppHandle) -> Option<PathBuf> {
+    let resource_dir = app.path().resource_dir().ok()?;
+    // Look for redline-* in resources (the sidecar naming convention)
+    if let Ok(entries) = fs::read_dir(&resource_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("redline-") {
+                return Some(entry.path());
+            }
+        }
+    }
+    None
+}
+
+/// Copy the bundled binary to the stable path (~/.redline/bin/redline).
+/// Skips if already up-to-date (version matches). Runs on every app launch.
+fn install_binary(app: &tauri::AppHandle) {
+    let dest = stable_bin_path();
+
+    // Version tracking: app version stored alongside the binary
+    let app_version = env!("CARGO_PKG_VERSION");
+    let version_file = el::config_dir().join(".bin-version");
+    let already_current = fs::read_to_string(&version_file)
+        .map(|v| v.trim() == app_version)
+        .unwrap_or(false);
+
+    if already_current && dest.exists() {
+        return;
+    }
+
+    let Some(src) = find_bundled_binary(app) else {
+        // Dev mode: binary may not be bundled yet. Try the dev path.
+        let dev_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("binaries");
+        if let Ok(entries) = fs::read_dir(&dev_src) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with("redline-") {
+                    let _ = copy_binary(&entry.path(), &dest);
+                    let _ = fs::write(&version_file, app_version);
+                    return;
+                }
+            }
+        }
+        return;
+    };
+
+    if copy_binary(&src, &dest).is_ok() {
+        let _ = fs::write(&version_file, app_version);
+        tracing::info!("Installed redline binary to {}", dest.display());
+    }
+}
+
+fn copy_binary(src: &PathBuf, dest: &PathBuf) -> std::io::Result<()> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::copy(src, dest)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dest, fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
+// ---------- setup info ----------
+
+#[derive(Serialize)]
+struct SetupInfo {
+    /// Where the binary was installed (or null if not installed).
+    binary_path: Option<String>,
+    /// App version for display.
+    app_version: String,
+    /// Whether the binary exists at the stable path.
+    binary_installed: bool,
+}
+
+#[derive(Serialize)]
+struct AgentConfig {
+    name: String,
+    /// Human-readable config file path.
+    config_path: String,
+    /// The snippet to paste.
+    snippet: String,
+    /// Short install command if CLI-based.
+    cli_command: Option<String>,
+}
+
+#[tauri::command]
+fn get_setup_info() -> CmdResult<SetupInfo> {
+    let dest = stable_bin_path();
+    let installed = dest.exists();
+    Ok(SetupInfo {
+        binary_path: if installed {
+            Some(dest.to_string_lossy().into_owned())
+        } else {
+            None
+        },
+        app_version: env!("CARGO_PKG_VERSION").into(),
+        binary_installed: installed,
+    })
+}
+
+#[tauri::command]
+fn get_agent_configs() -> CmdResult<Vec<AgentConfig>> {
+    let home = dirs_home();
+    let bin = stable_bin_path();
+    let bin_str = bin.to_string_lossy();
+
+    Ok(vec![
+        AgentConfig {
+            name: "Claude Code".into(),
+            config_path: format!("{}/.claude.json", home),
+            cli_command: Some(format!(
+                "claude mcp add redline --scope user -- {} mcp", bin_str
+            )),
+            snippet: format!(
+                "{{\n  \"mcpServers\": {{\n    \"redline\": {{\n      \"type\": \"stdio\",\n      \"command\": \"{}\",\n      \"args\": [\"mcp\"]\n    }}\n  }}\n}}",
+                bin_str
+            ),
+        },
+        AgentConfig {
+            name: "Codex".into(),
+            config_path: format!("{}/.codex/config.toml", home),
+            cli_command: Some(format!(
+                "codex mcp add redline -- {} mcp", bin_str
+            )),
+            snippet: format!(
+                "[mcp_servers.redline]\ncommand = \"{}\"\nargs = [\"mcp\"]\nenabled = true",
+                bin_str
+            ),
+        },
+    ])
+}
+
+fn dirs_home() -> String {
+    std::env::var("HOME").unwrap_or_else(|_| "~".into())
+}
 
 /// Spawn the async derivation daemon. Polls for pending derivation jobs every
 /// 30s and processes them via an LLM call if `REDLINE_MODEL_*` config is set.
@@ -249,6 +406,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
+            install_binary(app.handle());
             spawn_db_watcher(app.handle().clone());
             spawn_derivation_daemon();
             Ok(())
@@ -277,6 +435,8 @@ pub fn run() {
             list_feedback,
             compute_diff,
             analyze_pair,
+            get_setup_info,
+            get_agent_configs,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -5,6 +5,7 @@ use clap::{Parser, Subcommand};
 use redline as el;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use anyhow::Context;
 
 #[derive(Parser)]
 #[command(name = "redline", version, about = "Store (draft, final) email pairs + voice lessons for agent learning.")]
@@ -111,6 +112,9 @@ enum Cmd {
         before: Option<String>,
         #[arg(long)]
         after: Option<String>,
+        /// Content-type tags for scoping (e.g. "email,doc"). Omit for global.
+        #[arg(long)]
+        tags: Option<String>,
     },
     /// List stored voice patterns (optionally filtered by lesson).
     ListPatterns {
@@ -145,6 +149,34 @@ enum Cmd {
     Derive {
         #[arg(long)]
         watch: bool,
+    },
+
+    // --- hooks ---
+    /// Install, remove, or run as a lint hook in coding agents (Claude Code, Codex).
+    /// `redline hook check` reads a PreToolUse event from stdin, lints the
+    /// tool's content, and returns a deny decision if violations are found.
+    Hook {
+        #[command(subcommand)]
+        cmd: HookCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum HookCmd {
+    /// Read a PreToolUse event from stdin, extract text content, lint it,
+    /// and output a permission decision. Used by agent hook configs.
+    Check,
+    /// Install the redline lint hook into detected agents.
+    Install {
+        /// Target specific agent: claude-code, codex, or all (default).
+        #[arg(long, default_value = "all")]
+        agent: String,
+    },
+    /// Remove the redline lint hook from detected agents.
+    Remove {
+        /// Target specific agent: claude-code, codex, or all (default).
+        #[arg(long, default_value = "all")]
+        agent: String,
     },
 }
 
@@ -264,24 +296,34 @@ fn run() -> anyhow::Result<()> {
         }
 
         Cmd::Lint { draft_id, text } => {
-            let content = if let Some(t) = text {
-                t
+            let (content, tags) = if let Some(t) = text {
+                (t, Vec::new())
             } else if let Some(id) = draft_id {
                 match el::get_draft(&conn, id)? {
-                    Some(d) => d.revisions.last().map(|r| r.content.clone())
-                        .unwrap_or_default(),
+                    Some(d) => (
+                        d.revisions.last().map(|r| r.content.clone()).unwrap_or_default(),
+                        d.draft.tags,
+                    ),
                     None => anyhow::bail!("no draft with id {id}"),
                 }
             } else {
                 anyhow::bail!("provide a draft id or --text");
             };
-            let violations = el::lint_draft(&conn, &content)?;
+            let violations = if tags.is_empty() {
+                el::lint_draft(&conn, &content)?
+            } else {
+                el::lint_draft_scoped(&conn, &content, Some(&tags))?
+            };
             println!("{}", serde_json::to_string_pretty(&violations)?);
         }
-        Cmd::AddPattern { rule, pattern, pattern_type, direction, category, lesson_id, before, after } => {
+        Cmd::AddPattern { rule, pattern, pattern_type, direction, category, lesson_id, before, after, tags } => {
+            let tags_list: Vec<String> = tags
+                .as_deref()
+                .map(|s| s.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect())
+                .unwrap_or_default();
             let id = el::add_pattern(
                 &conn, lesson_id, &rule, &pattern, &pattern_type, &direction, &category,
-                before.as_deref(), after.as_deref(),
+                before.as_deref(), after.as_deref(), &tags_list,
             )?;
             println!("{id}");
         }
@@ -342,6 +384,273 @@ fn run() -> anyhow::Result<()> {
                 }
             });
         }
+        Cmd::Hook { cmd } => {
+            handle_hook(cmd)?;
+        }
+    }
+    Ok(())
+}
+
+// ---------- hook implementation ----------
+
+/// Minimum text length to trigger linting. Short strings (IDs, paths, titles)
+/// are skipped — only real content gets linted.
+const MIN_LINT_LEN: usize = 100;
+
+fn handle_hook(cmd: HookCmd) -> anyhow::Result<()> {
+    match cmd {
+        HookCmd::Check => hook_check(),
+        HookCmd::Install { agent } => hook_install(&agent),
+        HookCmd::Remove { agent } => hook_remove(&agent),
+    }
+}
+
+/// Read a PreToolUse event from stdin, extract text content from tool_input,
+/// lint it, and output a permission decision.
+///
+/// Works with both Claude Code and Codex (both send JSON on stdin with
+/// tool_name and tool_input fields). Returns a JSON object with
+/// hookSpecificOutput.permissionDecision.
+fn hook_check() -> anyhow::Result<()> {
+    use std::io::Read;
+    let mut input = String::new();
+    std::io::stdin().read_to_string(&mut input)?;
+
+    let event: serde_json::Value = serde_json::from_str(&input)
+        .context("invalid JSON on stdin")?;
+
+    let tool_input = event.get("tool_input")
+        .ok_or_else(|| anyhow::anyhow!("no tool_input in hook event"))?;
+
+    // Extract all string values from tool_input that are long enough to be
+    // content (not IDs, paths, or short params). Recurses into nested objects.
+    let content = extract_text(tool_input);
+
+    if content.len() < MIN_LINT_LEN {
+        // Not enough text to lint — allow the tool call.
+        return Ok(());
+    }
+
+    // Lint the extracted content.
+    let conn = el::connect()?;
+    let violations = el::lint_draft(&conn, &content)?;
+
+    if violations.is_empty() {
+        // Clean — allow.
+        return Ok(());
+    }
+
+    // Violations found — deny and tell the agent what to fix.
+    let reason = format_violations(&violations);
+    let decision = serde_json::json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason
+        }
+    });
+    println!("{}", serde_json::to_string_pretty(&decision)?);
+    Ok(())
+}
+
+/// Recursively extract all string values from a JSON value that are longer
+/// than MIN_LINT_LEN. Concatenates them with newlines.
+fn extract_text(val: &serde_json::Value) -> String {
+    let mut parts = Vec::new();
+    collect_text(val, &mut parts);
+    parts.join("\n")
+}
+
+fn collect_text(val: &serde_json::Value, out: &mut Vec<String>) {
+    match val {
+        serde_json::Value::String(s) => {
+            if s.len() >= MIN_LINT_LEN {
+                out.push(s.clone());
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                collect_text(item, out);
+            }
+        }
+        serde_json::Value::Object(obj) => {
+            for (_, v) in obj {
+                collect_text(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn format_violations(violations: &[el::Violation]) -> String {
+    let mut lines = vec![format!(
+        "Redline lint found {} voice violation(s). Fix these before publishing:",
+        violations.len()
+    )];
+    for (i, v) in violations.iter().enumerate() {
+        lines.push(format!(
+            "{}. ⚠ {} — {}",
+            i + 1,
+            v.rule,
+            if v.matched_text.is_empty() {
+                v.context.clone()
+            } else {
+                format!("found '{}' on line {}", v.matched_text, v.line)
+            }
+        ));
+    }
+    lines.push("".into());
+    lines.push("Fix the violations above, then retry. This block is enforced by the redline lint hook.".into());
+    lines.join("\n")
+}
+
+/// Install the redline lint hook into detected agents.
+fn hook_install(agent: &str) -> anyhow::Result<()> {
+    let bin = el::config_dir().join("bin").join("redline");
+    let bin_str = bin.to_string_lossy();
+    let home = std::env::var("HOME").unwrap_or_else(|_| "~".into());
+
+    let do_claude = agent == "all" || agent == "claude-code";
+    let do_codex = agent == "all" || agent == "codex";
+
+    if do_claude {
+        install_claude_hook(&home, &bin_str)?;
+    }
+    if do_codex {
+        install_codex_hook(&home, &bin_str)?;
+    }
+    if !do_claude && !do_codex {
+        anyhow::bail!("unknown agent: {agent}. Use claude-code, codex, or all.");
+    }
+    Ok(())
+}
+
+/// Claude Code hooks live in ~/.claude/settings.json under the "hooks" key.
+fn install_claude_hook(home: &str, bin: &str) -> anyhow::Result<()> {
+    let path = format!("{home}/.claude/settings.json");
+    let settings = std::fs::read_to_string(&path).unwrap_or_else(|_| "{}".into());
+    let mut settings: serde_json::Value = serde_json::from_str(&settings).unwrap_or_else(|_| serde_json::json!({}));
+
+    // ponytail: we merge into existing hooks without touching other entries.
+    // If settings has no hooks key, create it.
+    if settings.get("hooks").is_none() {
+        settings["hooks"] = serde_json::json!({});
+    }
+
+    let pre_tool = format!("{bin} hook check");
+    let redline_hook = serde_json::json!({
+        "matcher": "mcp__.*",
+        "hooks": [{
+            "type": "command",
+            "command": pre_tool
+        }]
+    });
+
+    // Check if redline hook already exists.
+    let pre = settings["hooks"].get("PreToolUse")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut pre = pre;
+    let already = pre.iter().any(|h| {
+        h.get("hooks").and_then(|h| h.as_array()).map(|arr| {
+            arr.iter().any(|hook| {
+                hook.get("command").and_then(|c| c.as_str())
+                    .map(|c| c.contains("redline hook check")).unwrap_or(false)
+            })
+        }).unwrap_or(false)
+    });
+
+    if !already {
+        pre.push(redline_hook);
+        settings["hooks"]["PreToolUse"] = serde_json::Value::Array(pre);
+        std::fs::write(&path, serde_json::to_string_pretty(&settings)?)?;
+        println!("✓ Installed redline hook for Claude Code ({path})");
+    } else {
+        println!("✓ Redline hook already installed for Claude Code");
+    }
+    Ok(())
+}
+
+/// Codex hooks live in ~/.codex/hooks/ as JSON files.
+fn install_codex_hook(home: &str, bin: &str) -> anyhow::Result<()> {
+    let hooks_dir = format!("{home}/.codex/hooks");
+    std::fs::create_dir_all(&hooks_dir)?;
+
+    let path = format!("{hooks_dir}/redline.json");
+    let config = serde_json::json!({
+        "hooks": {
+            "PreToolUse": [{
+                "matcher": "mcp__.*",
+                "hooks": [{
+                    "type": "command",
+                    "command": format!("{bin} hook check")
+                }]
+            }]
+        }
+    });
+
+    std::fs::write(&path, serde_json::to_string_pretty(&config)?)?;
+    println!("✓ Installed redline hook for Codex ({path})");
+    Ok(())
+}
+
+/// Remove the redline lint hook from detected agents.
+fn hook_remove(agent: &str) -> anyhow::Result<()> {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "~".into());
+
+    let do_claude = agent == "all" || agent == "claude-code";
+    let do_codex = agent == "all" || agent == "codex";
+
+    if do_claude {
+        remove_claude_hook(&home)?;
+    }
+    if do_codex {
+        remove_codex_hook(&home)?;
+    }
+    if !do_claude && !do_codex {
+        anyhow::bail!("unknown agent: {agent}. Use claude-code, codex, or all.");
+    }
+    Ok(())
+}
+
+fn remove_claude_hook(home: &str) -> anyhow::Result<()> {
+    let path = format!("{home}/.claude/settings.json");
+    let settings_str = std::fs::read_to_string(&path).unwrap_or_else(|_| "{}".into());
+    let mut settings: serde_json::Value = serde_json::from_str(&settings_str).unwrap_or_else(|_| serde_json::json!({}));
+
+    if let Some(pre) = settings.get_mut("hooks")
+        .and_then(|h| h.get_mut("PreToolUse"))
+        .and_then(|v| v.as_array_mut())
+    {
+        let before = pre.len();
+        pre.retain(|h| {
+            !h.get("hooks").and_then(|h| h.as_array()).map(|arr| {
+                arr.iter().any(|hook| {
+                    hook.get("command").and_then(|c| c.as_str())
+                        .map(|c| c.contains("redline hook check")).unwrap_or(false)
+                })
+            }).unwrap_or(false)
+        });
+        if pre.len() < before {
+            std::fs::write(&path, serde_json::to_string_pretty(&settings)?)?;
+            println!("✓ Removed redline hook from Claude Code");
+        } else {
+            println!("✓ No redline hook found in Claude Code");
+        }
+    } else {
+        println!("✓ No redline hook found in Claude Code");
+    }
+    Ok(())
+}
+
+fn remove_codex_hook(home: &str) -> anyhow::Result<()> {
+    let path = format!("{home}/.codex/hooks/redline.json");
+    if std::fs::remove_file(&path).is_ok() {
+        println!("✓ Removed redline hook from Codex");
+    } else {
+        println!("✓ No redline hook found in Codex");
     }
     Ok(())
 }

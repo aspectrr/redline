@@ -1,6 +1,6 @@
 ---
 name: redline
-description: Write documents that sound like the user by learning from (draft → final) revisions. Use when drafting, revising, or reviewing any writing — emails, PRDs, memos, proposals, blog posts, social posts — and whenever the user shares a draft alongside the version they actually sent. Stores pairs, lessons, and matchable patterns in a local SQLite db via the `redline` CLI or MCP server.
+description: Write documents that sound like the user by learning from (draft → final) revisions. Use when drafting, revising, or reviewing any writing — emails, PRDs, memos, proposals, blog posts, social posts — and whenever the user shares a draft alongside the version they actually sent. On first use, seed brand voice rules from existing docs. Stores pairs, lessons, and matchable patterns in a local SQLite db via the `redline` CLI or MCP server.
 ---
 
 # redline
@@ -10,9 +10,9 @@ Make any piece of writing sound like the user. The system learns from **(draft, 
 ## Where the data lives
 
 - DB: `~/.redline/redline.db` (shared by CLI, MCP server, and Tauri app). Override with `REDLINE_DB=/path/db`.
-- CLI: `redline` (on PATH)
-- MCP server: `redline mcp` (stdio, auto-configured in pi)
-- Tauri app: `cd redline-app && bun run tauri dev`
+- CLI: `~/.redline/bin/redline` (installed by the Tauri app on first launch)
+- MCP server: `redline mcp` (stdio — configured in your agent's MCP settings)
+- Tauri app: the desktop app manages the CLI binary and provides a drafting UI
 
 No LLM calls from the CLI/server. You do all reasoning in-session.
 
@@ -25,6 +25,56 @@ lint(content)
 ```
 
 Returns violations only. No draft created, no lifecycle, no learning. Fix violations, then post to wherever it's going.
+
+## Onboarding (first use)
+
+When you first connect to a redline MCP server with an empty DB, seed it from
+the user's existing brand voice docs, style guides, or writing samples.
+
+### How to seed
+
+1. Ask the user to share their brand voice guidelines, style guide, or writing
+   samples. Accept pasted text, file paths, or PDFs.
+2. Read the document(s) and extract concrete, enforceable rules. Focus on rules
+   that can be mechanically checked:
+   - Banned words or phrases ("never use 'utilize'")
+   - Required phrasing ("prefer 'quick note' over 'I wanted to reach out'")
+   - Punctuation rules ("no em-dashes")
+   - Sentence constraints ("under 20 words", "no passive voice")
+   - Capitalization rules ("always capitalize Product")
+3. For each rule:
+   - Call `add_lesson` with the rule as a one-sentence lesson, tagged `imported`
+   - If the rule is a literal pattern (banned word, word swap, max sentence
+     length, required phrasing), also call `add_pattern` with the match rule
+4. Skip vague rules like "be professional" or "write clearly" — they can't be
+   enforced or pattern-matched.
+
+### Good patterns to create
+
+| Rule | Pattern | Type | Direction |
+|---|---|---|---|
+| No em-dashes | `—` | literal | avoid |
+| Prefer 'use' over 'utilize' | `\butilize\b` | regex | avoid |
+| No 'I wanted to reach out' | `I wanted to reach out` | literal | avoid |
+| Prefer 'quick note' | `quick note` | literal | prefer |
+| Sentences under 20 words | `^[^.!?]{20,}[.!?]` | regex | avoid |
+
+### Rules that are lessons only (no pattern)
+
+- "Lead with the number in investor updates"
+- "Warmer tone in client replies"
+- "Cut throat-clearing openers"
+- "End with a question, not a statement"
+
+These are judgment calls. Store them as lessons (tagged `imported`) so they're
+available as context, but they can't be lint-matched.
+
+### After seeding
+
+Call `lint` on a sample piece of writing to verify the patterns work. If any
+patterns produce false positives, adjust or remove them with `delete_pattern`.
+
+---
 
 ## The draft workflow
 
@@ -106,7 +156,7 @@ Store a matchable pattern: `redline add-pattern --rule "<rule>" --pattern "<matc
 | `draft` | `create_draft` | Write draft, pass transcript, get patterns + violations + pending lessons |
 | `finalize` | `finalize_draft` | Finalize pair, get diff analysis + promotions back |
 | `analyze <pair_id>` | `analyze_diff` | Deep-dive: deletions, categorized changes, swaps, hits |
-| `add-pattern` | `add_pattern` | Create matchable voice pattern (literal or regex) |
+| `add-pattern` | `add_pattern` | Create matchable voice pattern (literal or regex, scoped via tags) |
 | `list-patterns` | `list_patterns` | See all patterns the lint engine uses |
 | `promote` | — | Manually trigger pattern promotion |
 | `add-lesson` | `add_lesson` | Store a derived voice lesson |
@@ -119,6 +169,22 @@ Store a matchable pattern: `redline add-pattern --rule "<rule>" --pattern "<matc
 
 - **literal** — case-insensitive substring match. Pattern `"—"` catches any em-dash.
 - **regex** — Rust regex syntax. Pattern `"^.{1,10}$"` catches terse one-liners.
+
+## Pattern scoping (content-type tags)
+
+Patterns can be scoped to specific content types using tags:
+
+- **No tags** → global rule, applies to ALL content.
+- **Tags** (e.g. `email`, `doc`, `prd`) → only applies when the content's tags include at least one matching tag.
+
+This lets you have different rules for different deliverables:
+- `email`-scoped: "no em-dashes in emails"
+- `doc`-scoped: "sentences under 20 words in documents"
+- Global (no tags): "never use 'utilize'"
+
+When creating a pattern, pass `tags: ["email"]` to scope it. The draft's first tag is its content type.
+
+When calling `lint`, pass `content_tags: ["email"]` to scope which patterns apply.
 
 Directions:
 - **avoid** — flag if pattern is **found** in the draft ("⚠ em-dash detected")
@@ -135,6 +201,42 @@ Patterns auto-promote from `unconfirmed` → `confirmed` after appearing in 3+ p
 - Context tags: `pitch`, `followup`, `external`, `internal`, `apology`, `decline`, `intro`, `update`, `announcement`, `review`.
 - Context line: audience + intent, e.g. `"cold intro to investor"` or `"internal PRD for payments v2"`.
 - Cross-type learning: when deriving lessons, check if a pattern from one type applies to others. "Cut throat-clearing openers" is true for emails, PRDs, and proposals alike.
+
+## Hooks (programmatic enforcement)
+
+The lint hook blocks MCP tool calls that publish content with voice violations.
+No agent prompt needed — it's a deterministic gate.
+
+### Install
+
+```bash
+redline hook install                    # all detected agents
+redline hook install --agent claude-code # just Claude Code
+redline hook install --agent codex       # just Codex
+```
+
+### Remove
+
+```bash
+redline hook remove                     # all
+redline hook remove --agent claude-code # just Claude Code
+```
+
+### How it works
+
+When the agent calls any MCP tool (`mcp__.*` matcher), the hook fires
+before the tool executes. It:
+
+1. Extracts text content (any string >100 chars) from the tool's parameters
+2. Lints it against all stored voice patterns
+3. If violations: denies the tool call with the violations listed
+4. If clean: allows the tool call to proceed
+
+The agent sees the violations in the deny reason and must fix them before
+retrying. No context window cost — the patterns are compiled and checked
+programmatically.
+
+---
 
 ## Failure modes
 
