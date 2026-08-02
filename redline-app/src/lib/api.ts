@@ -83,6 +83,7 @@ export interface Pattern {
   after_text: string | null;
   confidence: string;
   created_at: string;
+  tags: string[];
 }
 
 export interface Violation {
@@ -123,6 +124,19 @@ export interface DiffAnalysis {
   final_pattern_hits: { pattern_id: number; rule: string }[];
 }
 
+export interface SetupInfo {
+  binary_path: string | null;
+  app_version: string;
+  binary_installed: boolean;
+}
+
+export interface AgentConfig {
+  name: string;
+  config_path: string;
+  snippet: string;
+  cli_command: string | null;
+}
+
 export const api = {
   listDrafts: (includeFinalized = false) =>
     invoke<Draft[]>("list_drafts", { includeFinalized }),
@@ -150,12 +164,15 @@ export const api = {
   addPattern: (
     rule: string, pattern: string, patternType: string, direction: string, category: string,
     lessonId: number | null, beforeText: string | null, afterText: string | null,
+    tags: string[] = [],
   ) => invoke<number>("add_pattern", {
-    rule, pattern, patternType, direction, category, lessonId, beforeText, afterText,
+    rule, pattern, patternType, direction, category, lessonId, beforeText, afterText, tags,
   }),
   deletePattern: (patternId: number) => invoke<void>("delete_pattern", { patternId }),
   listFeedback: () => invoke<Feedback[]>("list_feedback"),
   computeDiff: (old: string, newText: string, mode?: string) =>
     invoke<string>("compute_diff", { old, new: newText, mode }),
   analyzePair: (pairId: number) => invoke<DiffAnalysis | null>("analyze_pair", { pairId }),
+  getSetupInfo: () => invoke<SetupInfo>("get_setup_info"),
+  getAgentConfigs: () => invoke<AgentConfig[]>("get_agent_configs"),
 };

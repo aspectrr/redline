@@ -226,3 +226,129 @@ code { background: var(--bg-3); padding: 1px 5px; border-radius: 4px; font-size:
   .drafts-layout, .library-layout { grid-template-columns: 220px 1fr; }
   .right-pane { display: none; }
 }
+
+/* --- setup view --- */
+
+.setup-layout {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 24px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+}
+
+.setup-section h3 {
+  margin: 0 0 8px;
+  font-size: 16px;
+}
+
+.setup-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 10px;
+  border-radius: 12px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.status-pill.ok { background: rgba(46, 204, 113, 0.15); color: #27ae60; }
+.status-pill.pending { background: rgba(241, 196, 15, 0.15); color: #f39c12; }
+
+.version-pill {
+  font-size: 11px;
+  color: var(--muted);
+  padding: 2px 8px;
+  border-radius: 8px;
+  background: var(--bg-elevated);
+}
+
+.setup-note {
+  font-size: 13px;
+  color: var(--muted);
+  margin: 4px 0 0;
+}
+
+.setup-desc {
+  font-size: 13px;
+  color: var(--muted);
+  margin: 0 0 12px;
+}
+
+.copy-block {
+  position: relative;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px 14px;
+  margin: 8px 0;
+}
+
+.copy-block pre {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.copy-block code {
+  font-size: 12px;
+  font-family: 'SF Mono', Menlo, monospace;
+  color: var(--text);
+}
+
+.copy-btn {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+}
+
+.agent-config {
+  margin-bottom: 16px;
+}
+
+.agent-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 2px;
+}
+
+.config-path {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.config-file {
+  font-size: 11px;
+  color: var(--muted);
+  margin: 2px 0 6px;
+}
+
+.prompt-card {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 14px;
+}
+
+.prompt-label {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: var(--muted);
+  margin: 0 0 6px;
+}
+
+.setup-hint {
+  font-size: 12px;
+  color: var(--muted);
+  margin: 8px 0 0;
+  line-height: 1.5;
+}

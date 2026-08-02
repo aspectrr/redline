@@ -1,10 +1,10 @@
 import { createSignal, createMemo, createEffect, onMount, onCleanup, on, For, Show, type JSX } from "solid-js";
 import { api, parseDiff } from "./lib/api";
-import type { Draft, DraftWithRevisions, Lesson, Pair, SearchResult, Pattern, Violation, Feedback, DiffAnalysis } from "./lib/api";
+import type { Draft, DraftWithRevisions, Lesson, Pair, SearchResult, Pattern, Violation, Feedback, DiffAnalysis, SetupInfo, AgentConfig } from "./lib/api";
 import { marked } from "marked";
 import "./App.css";
 
-type View = "drafts" | "library" | "search" | "lessons" | "patterns" | "feedback";
+type View = "drafts" | "library" | "search" | "lessons" | "patterns" | "feedback" | "setup";
 type RightTab = "diff" | "revisions" | "lessons" | "lint";
 
 export default function App() {
@@ -40,6 +40,10 @@ export default function App() {
   const [patterns, setPatterns] = createSignal<Pattern[]>([]);
   const [feedback, setFeedback] = createSignal<Feedback[]>([]);
 
+  // setup
+  const [setupInfo, setSetupInfo] = createSignal<SetupInfo | null>(null);
+  const [agentConfigs, setAgentConfigs] = createSignal<AgentConfig[]>([]);
+
   const flushError = (e: unknown) => setError(e instanceof Error ? e.message : String(e));
 
   const refreshDrafts = async () => {
@@ -69,6 +73,7 @@ export default function App() {
     if (v === "library" || v === "lessons") reloadLibrary();
     if (v === "patterns") reloadPatterns();
     if (v === "feedback") reloadFeedback();
+    if (v === "setup") reloadSetup();
   }));
 
   // Agents push drafts via CLI/MCP while the user is in another window. Refresh
@@ -80,12 +85,29 @@ export default function App() {
   });
 
   // Backend emits `db-changed` when an external process (CLI/MCP) writes to
-  // the shared DB. Replaces the 5s poll with push-based refresh.
+  // the shared DB. Reloads the sidebar list AND the currently open draft so
+  // agent revisions appear live. If the user is mid-edit (dirty), preserve
+  // their editor text but still refresh the revision/diff data underneath.
+  const onDbChanged = async () => {
+    await refreshDrafts();
+    const id = selectedId();
+    if (id == null) return;
+    try {
+      const d = await api.getDraft(id);
+      if (!d) return;
+      setCurrent(d);
+      // Only update editor text if the user isn't actively editing.
+      if (!dirty()) {
+        setEditorText(d.revisions[d.revisions.length - 1]?.content ?? "");
+      }
+    } catch { /* draft may have been deleted */ }
+  };
+
   onMount(() => {
     let unlisten: (() => void) | undefined;
     (async () => {
       const { listen } = await import("@tauri-apps/api/event");
-      unlisten = await listen("db-changed", () => refreshDrafts());
+      unlisten = await listen("db-changed", () => onDbChanged());
     })();
     onCleanup(() => unlisten?.());
   });
@@ -113,7 +135,8 @@ export default function App() {
     saveTimer = setTimeout(async () => {
       if (selectedId() == null) return;
       const id = selectedId()!;
-      const last = current()?.revisions[current()!.revisions.length - 1]?.content;
+      const cur = current();
+      const last = cur ? cur.revisions[cur.revisions.length - 1]?.content : undefined;
       if (val === last) { setDirty(false); return; }
       setSaving(true);
       try {
@@ -177,6 +200,9 @@ export default function App() {
   const deleteDraft = async () => {
     if (selectedId() == null) return;
     const id = selectedId()!;
+    // Clear any pending autosave so it can't race the delete.
+    if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+    setDirty(false);
     try {
       await api.deleteDraft(id);
       setSelectedId(null);
@@ -229,6 +255,13 @@ export default function App() {
     try { setFeedback(await api.listFeedback()); } catch (e) { flushError(e); }
   };
 
+  const reloadSetup = async () => {
+    try {
+      setSetupInfo(await api.getSetupInfo());
+      setAgentConfigs(await api.getAgentConfigs());
+    } catch (e) { flushError(e); }
+  };
+
   const openPair = async (id: number) => {
     try { setSelectedPair(await api.showPair(id)); } catch (e) { flushError(e); }
   };
@@ -244,6 +277,7 @@ export default function App() {
           <button class={view() === "lessons" ? "active" : ""} onClick={() => setView("lessons")}>Lessons</button>
           <button class={view() === "patterns" ? "active" : ""} onClick={() => setView("patterns")}>Patterns</button>
           <button class={view() === "feedback" ? "active" : ""} onClick={() => setView("feedback")}>Feedback</button>
+          <button class={view() === "setup" ? "active" : ""} onClick={() => setView("setup")}>Setup</button>
         </nav>
         {view() === "search" && (
           <div class="search-inline">
@@ -431,6 +465,10 @@ export default function App() {
 
       {view() === "feedback" && (
         <FeedbackView feedback={feedback()} />
+      )}
+
+      {view() === "setup" && (
+        <SetupView info={setupInfo()} agentConfigs={agentConfigs()} />
       )}
     </div>
   );
@@ -704,11 +742,13 @@ function PatternsView(props: { patterns: Pattern[]; onChanged: () => void }) {
   const [patternType, setPatternType] = createSignal("literal");
   const [direction, setDirection] = createSignal("avoid");
   const [category, setCategory] = createSignal("style");
+  const [tagsStr, setTagsStr] = createSignal("");
 
   const add = async () => {
     if (!rule().trim() || !pattern().trim()) return;
-    await api.addPattern(rule().trim(), pattern().trim(), patternType(), direction(), category(), null, null, null);
-    setRule(""); setPattern("");
+    const tags = tagsStr().split(",").map(t => t.trim()).filter(Boolean);
+    await api.addPattern(rule().trim(), pattern().trim(), patternType(), direction(), category(), null, null, null, tags);
+    setRule(""); setPattern(""); setTagsStr("");
     props.onChanged();
   };
 
@@ -731,6 +771,7 @@ function PatternsView(props: { patterns: Pattern[]; onChanged: () => void }) {
                   <div><strong>{p.rule}</strong></div>
                   <div class="pattern-meta">
                     <code>{p.pattern}</code> · {p.pattern_type} · {p.direction} · [{p.category}] · {p.confidence}
+                    {p.tags.length > 0 && <span class="scope-tags"> · scope: {p.tags.join(", ")}</span>}
                   </div>
                   {p.before_text && p.after_text && (
                     <div class="pattern-ex">
@@ -749,6 +790,7 @@ function PatternsView(props: { patterns: Pattern[]; onChanged: () => void }) {
         <h3>Add pattern</h3>
         <input value={rule()} onInput={e => setRule(e.currentTarget.value)} placeholder="Rule: e.g. No em-dashes in client emails" />
         <input value={pattern()} onInput={e => setPattern(e.currentTarget.value)} placeholder="Pattern: e.g. — or \b—\b" />
+        <input value={tagsStr()} onInput={e => setTagsStr(e.currentTarget.value)} placeholder="scope: email, doc (blank = all)" />
         <div class="pattern-opts">
           <select value={patternType()} onChange={e => setPatternType(e.currentTarget.value)}>
             <option value="literal">literal</option>
@@ -798,6 +840,99 @@ function FeedbackView(props: { feedback: Feedback[] }): JSX.Element {
             )}</For>
           </ul>
         )}
+      </section>
+    </div>
+  );
+}
+
+// --- setup view ---
+
+function CopyBlock(props: { text: string; label?: string }) {
+  const [copied, setCopied] = createSignal(false);
+  const copy = () => {
+    navigator.clipboard.writeText(props.text).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    });
+  };
+  return (
+    <div class="copy-block">
+      <pre><code>{props.text}</code></pre>
+      <button class="mini copy-btn" onClick={copy}>{copied() ? "✓ copied" : "copy"}</button>
+    </div>
+  );
+}
+
+function SetupView(props: { info: SetupInfo | null; agentConfigs: AgentConfig[] }) {
+  const binInstalled = () => props.info?.binary_installed ?? false;
+  const binPath = () => props.info?.binary_path ?? "~/.redline/bin/redline";
+
+  return (
+    <div class="setup-layout">
+      <section class="setup-section">
+        <h3>Redline Setup</h3>
+        <div class="setup-status">
+          <span class={"status-pill " + (binInstalled() ? "ok" : "pending")}>
+            {binInstalled() ? "✓ CLI installed" : "CLI not installed"}
+          </span>
+          {props.info && <span class="version-pill">v{props.info.app_version}</span>}
+        </div>
+        {binInstalled() ? (
+          <p class="setup-note">Binary at <code>{binPath()}</code></p>
+        ) : (
+          <p class="setup-note">The CLI will install automatically when you run the app.
+          If it hasn't, restart Redline.</p>
+        )}
+      </section>
+
+      <section class="setup-section">
+        <h3>1. Install the skill</h3>
+        <p class="setup-desc">Install the redline skill into your agent(s). This works with Claude Code, Codex, and 70+ other agents.</p>
+        <CopyBlock text="npx skills add aspectrr/redline -g -y" label="skill install" />
+      </section>
+
+      <section class="setup-section">
+        <h3>2. Connect the MCP server</h3>
+        <p class="setup-desc">Add redline as an MCP server so your agent can lint drafts and learn from edits.</p>
+        <For each={props.agentConfigs}>{(cfg) => (
+          <div class="agent-config">
+            <div class="agent-head">
+              <strong>{cfg.name}</strong>
+              {cfg.cli_command && (
+                <span class="config-path">or run: <code>{cfg.cli_command}</code></span>
+              )}
+            </div>
+            <p class="config-file">Config: <code>{cfg.config_path}</code></p>
+            <CopyBlock text={cfg.snippet} />
+          </div>
+        )}</For>
+      </section>
+
+      <section class="setup-section">
+        <h3>3. Onboard your agent</h3>
+        <p class="setup-desc">After installing the skill and MCP server, tell your agent to seed brand guidelines from your existing docs.</p>
+        <div class="prompt-card">
+          <p class="prompt-label">Paste this to your agent:</p>
+          <CopyBlock text="I have brand voice guidelines and writing samples. Read through them and extract enforceable rules. For each rule, call add_lesson and add_pattern to store it in redline. Tag everything as 'imported'. Skip vague rules that can't be enforced." />
+        </div>
+        <p class="setup-hint">The agent will read your docs, extract concrete rules (banned words, sentence length, phrasing preferences), and create lessons + patterns that immediately lint future drafts.</p>
+      </section>
+
+      <section class="setup-section">
+        <h3>4. Verify writing</h3>
+        <p class="setup-desc">Ask your agent to check any writing against your voice rules before sending.</p>
+        <div class="prompt-card">
+          <p class="prompt-label">Example:</p>
+          <CopyBlock text="Lint this draft with redline before I send it. Fix any violations." />
+        </div>
+        <p class="setup-hint">The agent calls <code>lint</code>, gets violations, and fixes them before you see the draft. No style prompt needed — the patterns are deterministic.</p>
+      </section>
+
+      <section class="setup-section">
+        <h3>5. Enforce automatically (optional)</h3>
+        <p class="setup-desc">Install a lint hook so every MCP tool call that publishes content gets linted automatically. The agent can't skip it.</p>
+        <CopyBlock text={`redline hook install`} label="hook install" />
+        <p class="setup-hint">This blocks MCP tool calls (Google Docs, email, etc.) that contain voice violations. The agent must fix violations before the tool call proceeds. Remove with <code>redline hook remove</code>.</p>
       </section>
     </div>
   );

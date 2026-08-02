@@ -156,6 +156,9 @@ struct RestoreRevisionParams {
 struct LintParams {
     /// The text to lint against stored voice patterns.
     content: String,
+    /// Content-type tags for scoping (e.g. ["email"], ["doc"]). When provided,
+    /// only global patterns and patterns whose tags overlap with these will apply.
+    content_tags: Option<Vec<String>>,
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -195,6 +198,9 @@ struct AddPatternParams {
     before_text: Option<String>,
     /// Example after-text (optional, for agent context).
     after_text: Option<String>,
+    /// Content-type tags for scoping (e.g. ["email"], ["doc", "prd"]).
+    /// Empty or omitted = applies to all content (global rule).
+    tags: Option<Vec<String>>,
 }
 
 fn default_literal() -> String { "literal".into() }
@@ -422,7 +428,10 @@ impl EmailServer {
         tool_op(|conn| {
             let source = p.source.as_deref().unwrap_or("agent");
             let id = el::save_revision(conn, p.draft_id, &p.content, source)?;
-            let violations = el::lint_draft(conn, &p.content)?;
+            // Get the draft's tags for scoped linting.
+            let draft = el::get_draft(conn, p.draft_id)?;
+            let tags: Vec<String> = draft.map(|d| d.draft.tags).unwrap_or_default();
+            let violations = el::lint_draft_scoped(conn, &p.content, Some(&tags))?;
             Ok(ok_json(serde_json::json!({
                 "revision_id": id,
                 "violations": violations,
@@ -504,10 +513,11 @@ impl EmailServer {
     // Google Docs, etc.) without the draft lifecycle.
 
     /// Lint any text against stored voice patterns. No draft needed.
-    #[tool(description = "Lint any text against all stored voice patterns without creating a draft. Use this before writing to external systems (Linear, Google Docs, Slack, etc.) to catch voice violations. Returns violations only — no draft, no lifecycle.")]
+    #[tool(description = "Lint any text against stored voice patterns without creating a draft. Use this before writing to external systems (Linear, Google Docs, Slack, etc.) to catch voice violations. Pass content_tags (e.g. [\"email\"], [\"doc\"]) to scope which patterns apply. Returns violations only — no draft, no lifecycle.")]
     fn lint(&self, Parameters(p): Parameters<LintParams>) -> ToolResult {
         tool_op(|conn| {
-            let violations = el::lint_draft(conn, &p.content)?;
+            let tags = p.content_tags.unwrap_or_default();
+            let violations = el::lint_draft_scoped(conn, &p.content, Some(&tags))?;
             Ok(ok_json(serde_json::json!({ "violations": violations })))
         })
     }
@@ -516,9 +526,10 @@ impl EmailServer {
     #[tool(description = "Add a matchable voice pattern for the lint engine. pattern_type is 'literal' or 'regex'. direction is 'avoid' (flag if found) or 'prefer' (flag if absent). Returns the new pattern id.")]
     fn add_pattern(&self, Parameters(p): Parameters<AddPatternParams>) -> ToolResult {
         tool_op(|conn| {
+            let tags = p.tags.unwrap_or_default();
             let id = el::add_pattern(
                 conn, p.lesson_id, &p.rule, &p.pattern, &p.pattern_type,
-                &p.direction, &p.category, p.before_text.as_deref(), p.after_text.as_deref(),
+                &p.direction, &p.category, p.before_text.as_deref(), p.after_text.as_deref(), &tags,
             )?;
             Ok(ok_json(serde_json::json!({ "pattern_id": id })))
         })

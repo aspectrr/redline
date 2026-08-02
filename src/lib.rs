@@ -101,6 +101,29 @@ CREATE TABLE IF NOT EXISTS models_cache (
 );
 ";
 
+/// The config directory (~/.redline). Override with REDLINE_DB for the DB
+/// file, but the directory is always derived from that or HOME.
+pub fn config_dir() -> PathBuf {
+    if let Ok(p) = std::env::var("REDLINE_DB") {
+        // If REDLINE_DB is set, the config dir is its parent.
+        return PathBuf::from(p)
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| {
+                let mut p = std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                p.push(".redline");
+                p
+            });
+    }
+    let mut p = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    p.push(".redline");
+    p
+}
+
 /// Where the shared, cross-project writing DB lives.
 /// Override with `REDLINE_DB=/abs/path/redline.db`.
 /// Falls back to legacy `emails.db` if it exists (backward compat).
@@ -108,10 +131,7 @@ pub fn db_path() -> PathBuf {
     if let Ok(p) = std::env::var("REDLINE_DB") {
         return PathBuf::from(p);
     }
-    let mut p = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    p.push(".redline");
+    let p = config_dir();
     let new_path = p.join("redline.db");
     let legacy_path = p.join("emails.db");
     if new_path.exists() {
@@ -145,6 +165,8 @@ pub fn connect_at(path: &std::path::Path) -> anyhow::Result<Connection> {
     // Migration: add transcript column to existing DBs (idempotent — fails
     // silently if the column already exists).
     let _ = conn.execute_batch("ALTER TABLE drafts ADD COLUMN transcript TEXT");
+    // Migration: add tags column to patterns for content-type scoping.
+    let _ = conn.execute_batch("ALTER TABLE patterns ADD COLUMN tags TEXT");
     // WAL so the Tauri UI and the CLI can both touch the DB without clobbering.
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
@@ -517,6 +539,9 @@ pub struct Pattern {
     pub after_text: Option<String>,
     pub confidence: String,    // "unconfirmed" | "confirmed"
     pub created_at: String,
+    /// Content-type tags for scoping (e.g. ["email"], ["doc", "prd"]).
+    /// Empty = applies to all content (global rule).
+    pub tags: Vec<String>,
 }
 
 /// One rule violation found in draft content.
@@ -856,7 +881,7 @@ pub fn create_draft_with_context(
 ) -> anyhow::Result<DraftContext> {
     let draft_id = create_draft(conn, content, context, tags, source, transcript)?;
     let patterns = list_patterns(conn, None)?;
-    let violations = lint_draft(conn, content)?;
+    let violations = lint_draft_scoped(conn, content, Some(tags))?;
     let pending_lessons = pending_lessons(conn)?;
     Ok(DraftContext { draft_id, patterns, violations, pending_lessons })
 }
@@ -994,12 +1019,14 @@ pub fn add_pattern(
     category: &str,
     before_text: Option<&str>,
     after_text: Option<&str>,
+    tags: &[String],
 ) -> anyhow::Result<i64> {
     let now = now_iso();
+    let tags_json = serde_json::to_string(tags)?;
     conn.execute(
-        "INSERT INTO patterns (lesson_id, rule, pattern, pattern_type, direction, category, before_text, after_text, confidence, created_at)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'unconfirmed',?9)",
-        params![lesson_id, rule, pattern, pattern_type, direction, category, before_text, after_text, now],
+        "INSERT INTO patterns (lesson_id, rule, pattern, pattern_type, direction, category, before_text, after_text, confidence, created_at, tags)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'unconfirmed',?9,?10)",
+        params![lesson_id, rule, pattern, pattern_type, direction, category, before_text, after_text, now, tags_json],
     )?;
     Ok(conn.last_insert_rowid())
 }
@@ -1007,12 +1034,12 @@ pub fn add_pattern(
 pub fn list_patterns(conn: &Connection, lesson_id: Option<i64>) -> anyhow::Result<Vec<Pattern>> {
     let mut stmt = if lesson_id.is_some() {
         conn.prepare(
-            "SELECT id, lesson_id, rule, pattern, pattern_type, direction, category, before_text, after_text, confidence, created_at
+            "SELECT id, lesson_id, rule, pattern, pattern_type, direction, category, before_text, after_text, confidence, created_at, tags
              FROM patterns WHERE lesson_id = ?1 ORDER BY id DESC",
         )?
     } else {
         conn.prepare(
-            "SELECT id, lesson_id, rule, pattern, pattern_type, direction, category, before_text, after_text, confidence, created_at
+            "SELECT id, lesson_id, rule, pattern, pattern_type, direction, category, before_text, after_text, confidence, created_at, tags
              FROM patterns ORDER BY id DESC",
         )?
     };
@@ -1076,11 +1103,35 @@ pub fn promote_patterns(conn: &Connection) -> anyhow::Result<Vec<(i64, String, u
 /// Scan draft content against all stored patterns. Returns violations for
 /// "avoid" patterns that matched and suggestions for "prefer" patterns that
 /// were absent.
+///
+/// Patterns are filtered by tag overlap: if a pattern has tags, it only applies
+/// when the content's tags share at least one tag. Patterns with no tags are
+/// global — they apply to all content.
 pub fn lint_draft(conn: &Connection, content: &str) -> anyhow::Result<Vec<Violation>> {
+    lint_draft_scoped(conn, content, None)
+}
+
+/// Lint with content-type scoping. `content_tags` are the tags of the draft
+/// or content being linted (e.g. ["email", "external"]). Patterns with no
+/// tags always apply; patterns with tags only apply if they share at least
+/// one tag with the content.
+pub fn lint_draft_scoped(
+    conn: &Connection,
+    content: &str,
+    content_tags: Option<&[String]>,
+) -> anyhow::Result<Vec<Violation>> {
     let patterns = list_patterns(conn, None)?;
     let mut violations = Vec::new();
 
     for pat in &patterns {
+        // Skip patterns scoped to a content type that doesn't match.
+        if !pat.tags.is_empty() {
+            if let Some(ct) = content_tags {
+                if !pat.tags.iter().any(|t| ct.contains(t)) {
+                    continue;
+                }
+            }
+        }
         let matches = match pat.pattern_type.as_str() {
             "regex" => {
                 match regex::Regex::new(&pat.pattern) {
@@ -1598,6 +1649,11 @@ fn row_to_draft(r: &rusqlite::Row<'_>) -> rusqlite::Result<Draft> {
 }
 
 fn row_to_pattern(r: &rusqlite::Row<'_>) -> rusqlite::Result<Pattern> {
+    let tags_json: Option<String> = r.get(11)?;
+    let tags = tags_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+        .unwrap_or_default();
     Ok(Pattern {
         id: r.get(0)?,
         lesson_id: r.get(1)?,
@@ -1610,6 +1666,7 @@ fn row_to_pattern(r: &rusqlite::Row<'_>) -> rusqlite::Result<Pattern> {
         after_text: r.get(8)?,
         confidence: r.get(9)?,
         created_at: r.get(10)?,
+        tags,
     })
 }
 
@@ -1802,9 +1859,9 @@ mod tests {
         let conn = connect_at(&path).unwrap();
 
         // avoid pattern: em-dashes
-        add_pattern(&conn, None, "No em-dashes", "—", "literal", "avoid", "punctuation", None, None).unwrap();
+        add_pattern(&conn, None, "No em-dashes", "—", "literal", "avoid", "punctuation", None, None, &[]).unwrap();
         // prefer pattern: use the word "quick" not "fast"
-        add_pattern(&conn, None, "Prefer quick over fast", "quick", "literal", "prefer", "style", None, None).unwrap();
+        add_pattern(&conn, None, "Prefer quick over fast", "quick", "literal", "prefer", "style", None, None, &[]).unwrap();
 
         // content with an em-dash and no "quick" → 2 violations
         let v = lint_draft(&conn, "Hey — that was fast.").unwrap();
@@ -1823,7 +1880,7 @@ mod tests {
     fn lint_regex_pattern_works() {
         let path = tmp_db();
         let conn = connect_at(&path).unwrap();
-        add_pattern(&conn, None, "No terse openers", r"^.{1,10}$", "regex", "avoid", "style", None, None).unwrap();
+        add_pattern(&conn, None, "No terse openers", r"^.{1,10}$", "regex", "avoid", "style", None, None, &[]).unwrap();
         let v = lint_draft(&conn, "Hi.").unwrap();
         assert!(!v.is_empty(), "regex pattern should match terse 'Hi.'");
     }
@@ -1833,7 +1890,7 @@ mod tests {
         let path = tmp_db();
         let conn = connect_at(&path).unwrap();
         // pattern: avoid em-dashes
-        add_pattern(&conn, None, "No em-dashes", "—", "literal", "avoid", "punctuation", None, None).unwrap();
+        add_pattern(&conn, None, "No em-dashes", "—", "literal", "avoid", "punctuation", None, None, &[]).unwrap();
         // pair: draft had em-dash, final removed it
         let pair_id = add_pair(&conn, "Hey — quick update.", "Hey. Quick update.", Some("test"), &[]).unwrap();
         let a = analyze_diff(&conn, pair_id).unwrap().expect("analysis exists");
@@ -1864,7 +1921,7 @@ mod tests {
         let path = tmp_db();
         let conn = connect_at(&path).unwrap();
         // seed a pattern
-        add_pattern(&conn, None, "No em-dashes", "—", "literal", "avoid", "punctuation", None, None).unwrap();
+        add_pattern(&conn, None, "No em-dashes", "—", "literal", "avoid", "punctuation", None, None, &[]).unwrap();
 
         let ctx = create_draft_with_context(
             &conn, "Hey — quick note.", Some("test"), &[], "agent", None,
@@ -1893,7 +1950,7 @@ mod tests {
     fn promote_patterns_auto_confirms_at_three_occurrences() {
         let path = tmp_db();
         let conn = connect_at(&path).unwrap();
-        add_pattern(&conn, None, "No reach out", "reach out", "literal", "avoid", "style", None, None).unwrap();
+        add_pattern(&conn, None, "No reach out", "reach out", "literal", "avoid", "style", None, None, &[]).unwrap();
 
         // add 2 pairs with the pattern in the draft — not enough yet
         add_pair(&conn, "I wanted to reach out.", "Quick note.", None, &[]).unwrap();
