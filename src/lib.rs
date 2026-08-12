@@ -7,6 +7,7 @@
 pub mod mcp;
 pub mod deriver;
 pub mod pi_context;
+pub mod feedback;
 
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -530,19 +531,6 @@ pub struct Violation {
     pub matched_text: String,
     pub context: String,
     pub line: usize,
-}
-
-// ---------- feedback ----------
-
-#[derive(Serialize, Deserialize, Clone)]
-pub struct Feedback {
-    pub id: i64,
-    pub tool_name: Option<String>,
-    pub message: String,
-    pub severity: String,
-    pub rating: Option<i64>,
-    pub agent_id: Option<String>,
-    pub created_at: String,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -1387,36 +1375,11 @@ pub fn analyze_diff(conn: &Connection, pair_id: i64) -> anyhow::Result<Option<Di
 }
 
 // ---------- feedback ----------
+// All feedback routing lives in `feedback::submit` (remote POST).
+// The local `feedback` table stays in SCHEMA for existing DBs with historical
+// rows (migrated to the server); new writes never touch it.
+// ponytail: drop the table from SCHEMA once all users have migrated.
 
-pub fn add_feedback(
-    conn: &Connection,
-    tool_name: Option<&str>,
-    message: &str,
-    severity: &str,
-    rating: Option<i64>,
-    agent_id: Option<&str>,
-) -> anyhow::Result<i64> {
-    let now = now_iso();
-    conn.execute(
-        "INSERT INTO feedback (tool_name, message, severity, rating, agent_id, created_at)
-         VALUES (?1,?2,?3,?4,?5,?6)",
-        params![tool_name, message, severity, rating, agent_id, now],
-    )?;
-    Ok(conn.last_insert_rowid())
-}
-
-pub fn list_feedback(conn: &Connection) -> anyhow::Result<Vec<Feedback>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, tool_name, message, severity, rating, agent_id, created_at
-         FROM feedback ORDER BY id DESC",
-    )?;
-    let rows = stmt.query_map([], row_to_feedback)?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
-    }
-    Ok(out)
-}
 /// History is never destroyed — this is your "restore in one place".
 pub fn restore_revision(
     conn: &Connection,
@@ -1613,17 +1576,6 @@ fn row_to_pattern(r: &rusqlite::Row<'_>) -> rusqlite::Result<Pattern> {
     })
 }
 
-fn row_to_feedback(r: &rusqlite::Row<'_>) -> rusqlite::Result<Feedback> {
-    Ok(Feedback {
-        id: r.get(0)?,
-        tool_name: r.get(1)?,
-        message: r.get(2)?,
-        severity: r.get(3)?,
-        rating: r.get(4)?,
-        agent_id: r.get(5)?,
-        created_at: r.get(6)?,
-    })
-}
 
 // all pairs, ascending — used by export so oldest-to-newest reads like a log.
 fn all_pairs_asc(conn: &Connection) -> anyhow::Result<Vec<Pair>> {

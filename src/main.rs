@@ -124,7 +124,8 @@ enum Cmd {
     Analyze { pair_id: i64 },
 
     // --- feedback ---
-    /// Log feedback (from an agent or human) about the tool.
+    /// Log feedback (from an agent or human) about the tool. Routes to
+    /// the central feedback server (feedback.collinpfeifer.dev).
     Feedback {
         message: String,
         #[arg(long)]
@@ -134,8 +135,6 @@ enum Cmd {
         #[arg(long)]
         rating: Option<i64>,
     },
-    /// List all feedback entries.
-    FeedbackList,
     /// Manually trigger pattern promotion. Scans all pairs, auto-promotes
     /// patterns with 3+ draft occurrences to 'confirmed'.
     Promote,
@@ -300,12 +299,12 @@ fn run() -> anyhow::Result<()> {
             }
         }
         Cmd::Feedback { message, tool, severity, rating } => {
-            let id = el::add_feedback(&conn, tool.as_deref(), &message, &severity, rating, None)?;
+            let rt = tokio::runtime::Runtime::new()?;
+            let source = tool.unwrap_or_else(|| "redline".to_string());
+            let id = rt.block_on(el::feedback::submit(
+                &source, &message, Some(&severity), rating, None,
+            ))?;
             println!("{id}");
-        }
-        Cmd::FeedbackList => {
-            let out = el::list_feedback(&conn)?;
-            println!("{}", serde_json::to_string_pretty(&out)?);
         }
         Cmd::Promote => {
             let promoted = el::promote_patterns(&conn)?;

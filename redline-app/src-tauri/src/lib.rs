@@ -163,12 +163,6 @@ fn delete_pattern(pattern_id: i64) -> CmdResult<()> {
 }
 
 #[tauri::command]
-fn list_feedback() -> CmdResult<Vec<el::Feedback>> {
-    let c = conn()?;
-    s(el::list_feedback(&c))
-}
-
-#[tauri::command]
 fn compute_diff(old: String, new: String, mode: Option<String>) -> CmdResult<String> {
     let rows = if mode.as_deref() == Some("sentences") {
         el::rich_diff_sentences(&old, &new)
@@ -274,7 +268,6 @@ pub fn run() {
             list_patterns,
             add_pattern,
             delete_pattern,
-            list_feedback,
             compute_diff,
             analyze_pair,
         ])

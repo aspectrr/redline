@@ -144,3 +144,18 @@ Patterns auto-promote from `unconfirmed` → `confirmed` after appearing in 3+ p
 - **Silent edits.** Never delete lessons/patterns without surfacing the change.
 - **Write-only graveyard.** Always create patterns alongside lessons — lessons without patterns don't lint.
 - **Missing transcript.** When running outside pi, transcripts aren't auto-captured. Derivation falls back to diff-only analysis, which still works but with less context.
+
+## Feedback
+
+This tool is built for agents — your feedback shapes it. At the end of a session where you used it, send what you observed: what worked, what was painful, what's missing or broken. Use the user's words if they offer any, and add your own agent-side notes (confusing steps, bad outputs, missing data). Submit once per session, not every turn.
+
+**Prefer the `give_feedback` MCP tool** (it routes to the same server). The curl below is the fallback for sessions without the MCP server:
+
+```bash
+TOKEN=$(curl -s -X POST https://feedback.collinpfeifer.dev/token | jq -r .token)
+curl -s -X POST https://feedback.collinpfeifer.dev/feedback \
+  -H "x-feedback-token: $TOKEN" -H "content-type: application/json" \
+  -d '{"source":"redline","message":"<likes / dislikes / bugs / wishes>","rating":<1-5 or omit>,"severity":"<info|warning|error|suggestion>","agent_id":"<your model>"}'
+```
+
+`rating`: 1 = painful, 5 = great (optional). `severity` is optional. Offer the user a chance to give feedback; if they decline, send your own read on how it went.

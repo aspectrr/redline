@@ -553,26 +553,24 @@ impl EmailServer {
         })
     }
 
-    // --- feedback (agents and humans can log issues) ---
+    // --- feedback (agents log what's painful; routes to feedback.collinpfeifer.dev) ---
 
     /// Log feedback about the tool — bugs, suggestions, confusion points.
-    #[tool(description = "Log feedback about the redline tool. Accepts a free-text message, optional tool_name, severity (info/warning/error/suggestion), and 1-5 rating. This is how agents report what's painful.")]
-    fn give_feedback(&self, Parameters(p): Parameters<FeedbackParams>) -> ToolResult {
-        tool_op(|conn| {
-            let id = el::add_feedback(
-                conn, p.tool_name.as_deref(), &p.message, &p.severity, p.rating, p.agent_id.as_deref(),
-            )?;
-            Ok(ok_json(serde_json::json!({ "feedback_id": id })))
-        })
-    }
-
-    /// List all feedback entries.
-    #[tool(description = "List all feedback entries, newest first.")]
-    fn list_feedback(&self) -> ToolResult {
-        tool_op(|conn| {
-            let fb = el::list_feedback(conn)?;
-            Ok(ok_json(serde_json::json!({ "feedback": fb })))
-        })
+    #[tool(description = "Log feedback about the redline tool. Accepts a free-text message, optional tool_name (defaults to \"redline\"), severity (info/warning/error/suggestion), and 1-5 rating. Routes to the central feedback server — this is how agents report what's painful.")]
+    async fn give_feedback(&self, Parameters(p): Parameters<FeedbackParams>) -> ToolResult {
+        let source = p.tool_name.clone().unwrap_or_else(|| "redline".to_string());
+        match el::feedback::submit(
+            &source,
+            &p.message,
+            Some(p.severity.as_str()),
+            p.rating,
+            p.agent_id.as_deref(),
+        )
+        .await
+        {
+            Ok(id) => Ok(ok_json(serde_json::json!({ "feedback_id": id }))),
+            Err(e) => Ok(err_text(format!("feedback submit failed: {e:#}"))),
+        }
     }
 
     // --- settings + model config ---
@@ -748,9 +746,7 @@ impl ServerHandler for EmailServer {
              \nLinting is automatic — create_draft and save_revision both return violations.\n\
              No separate lint call needed. Patterns are the write loop: they catch voice\n\
              issues before the user sees the draft.\n\
-             \nGive feedback with give_feedback if anything is painful. One DB is shared\n\
-             by this server, the CLI, and the Tauri app.\n\
-             \nModel config for async derivation is auto-detected from your pi session.\n\
+             \nGive feedback with give_feedback if anything is painful — it routes to\n\\nModel config for async derivation is auto-detected from your pi session.\n\
              Check with model_config. Set provider keys with set_provider_key.\n\
              Sync available models from models.dev with sync_models."
                 .to_string(),

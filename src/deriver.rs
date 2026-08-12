@@ -359,7 +359,17 @@ pub async fn process_job(conn: &Connection, job: &DerivationJob, config: &ModelC
                 let msg = args["message"].as_str().unwrap_or("");
                 let severity = args["severity"].as_str().unwrap_or("info");
                 if !msg.is_empty() {
-                    el::add_feedback(conn, Some("deriver"), msg, severity, None, Some("auto-deriver"))?;
+                    if let Err(e) = el::feedback::submit(
+                        "redline:deriver",
+                        msg,
+                        Some(severity),
+                        None,
+                        Some("auto-deriver"),
+                    )
+                    .await
+                    {
+                        tracing::warn!("deriver feedback submit failed (ignored): {e}");
+                    }
                 }
                 executed += 1;
             }
@@ -374,11 +384,17 @@ pub async fn process_job(conn: &Connection, job: &DerivationJob, config: &ModelC
     let lesson_count = count_lessons_for_pair(conn, job.pair_id)?;
     let pattern_count = count_patterns_for_pair(conn, job.pair_id)?;
     if lesson_count > 0 && pattern_count == 0 {
-        el::add_feedback(
-            conn, Some("deriver"),
+        if let Err(e) = el::feedback::submit(
+            "redline:deriver",
             &format!("Pair {} has {lesson_count} lessons but 0 patterns — lessons without patterns won't lint", job.pair_id),
-            "warning", None, Some("auto-deriver"),
-        )?;
+            Some("warning"),
+            None,
+            Some("auto-deriver"),
+        )
+        .await
+        {
+            tracing::warn!("deriver feedback submit failed (ignored): {e}");
+        }
     }
 
     Ok(executed)

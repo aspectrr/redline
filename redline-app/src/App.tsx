@@ -1,10 +1,10 @@
 import { createSignal, createMemo, createEffect, onMount, onCleanup, on, For, Show, type JSX } from "solid-js";
 import { api, parseDiff } from "./lib/api";
-import type { Draft, DraftWithRevisions, Lesson, Pair, SearchResult, Pattern, Violation, Feedback, DiffAnalysis } from "./lib/api";
+import type { Draft, DraftWithRevisions, Lesson, Pair, SearchResult, Pattern, Violation, DiffAnalysis } from "./lib/api";
 import { marked } from "marked";
 import "./App.css";
 
-type View = "drafts" | "library" | "search" | "lessons" | "patterns" | "feedback";
+type View = "drafts" | "library" | "search" | "lessons" | "patterns";
 type RightTab = "diff" | "revisions" | "lessons" | "lint";
 
 export default function App() {
@@ -34,11 +34,10 @@ export default function App() {
   const [q, setQ] = createSignal("");
   const [results, setResults] = createSignal<SearchResult | null>(null);
 
-  // lint + patterns + feedback
+  // lint + patterns
   const [violations, setViolations] = createSignal<Violation[]>([]);
   const [linting, setLinting] = createSignal(false);
   const [patterns, setPatterns] = createSignal<Pattern[]>([]);
-  const [feedback, setFeedback] = createSignal<Feedback[]>([]);
 
   const flushError = (e: unknown) => setError(e instanceof Error ? e.message : String(e));
 
@@ -68,7 +67,6 @@ export default function App() {
     if (v === "drafts") refreshDrafts();
     if (v === "library" || v === "lessons") reloadLibrary();
     if (v === "patterns") reloadPatterns();
-    if (v === "feedback") reloadFeedback();
   }));
 
   // Agents push drafts via CLI/MCP while the user is in another window. Refresh
@@ -225,10 +223,6 @@ export default function App() {
     try { setPatterns(await api.listPatterns()); } catch (e) { flushError(e); }
   };
 
-  const reloadFeedback = async () => {
-    try { setFeedback(await api.listFeedback()); } catch (e) { flushError(e); }
-  };
-
   const openPair = async (id: number) => {
     try { setSelectedPair(await api.showPair(id)); } catch (e) { flushError(e); }
   };
@@ -243,7 +237,6 @@ export default function App() {
           <button class={view() === "search" ? "active" : ""} onClick={() => setView("search")}>Search</button>
           <button class={view() === "lessons" ? "active" : ""} onClick={() => setView("lessons")}>Lessons</button>
           <button class={view() === "patterns" ? "active" : ""} onClick={() => setView("patterns")}>Patterns</button>
-          <button class={view() === "feedback" ? "active" : ""} onClick={() => setView("feedback")}>Feedback</button>
         </nav>
         {view() === "search" && (
           <div class="search-inline">
@@ -429,9 +422,6 @@ export default function App() {
         <PatternsView patterns={patterns()} onChanged={reloadPatterns} />
       )}
 
-      {view() === "feedback" && (
-        <FeedbackView feedback={feedback()} />
-      )}
     </div>
   );
 }
@@ -772,33 +762,4 @@ function PatternsView(props: { patterns: Pattern[]; onChanged: () => void }) {
   );
 }
 
-// --- feedback view ---
 
-function FeedbackView(props: { feedback: Feedback[] }): JSX.Element {
-  return (
-    <div class="search-layout">
-      <section>
-        <h3>Feedback ({props.feedback.length})</h3>
-        <p class="hint">Agents log feedback via the <code>give_feedback</code> MCP tool or <code>redline feedback</code> CLI command.</p>
-        {props.feedback.length === 0 ? (
-          <div class="empty">No feedback yet.</div>
-        ) : (
-          <ul class="feedback-list">
-            <For each={props.feedback}>{(f) => (
-              <li class={"feedback-item " + f.severity}>
-                <div class="fb-head">
-                  <span class={"sev " + f.severity}>{f.severity}</span>
-                  {f.tool_name && <span class="fb-tool">{f.tool_name}</span>}
-                  {f.rating != null && <span class="fb-rating">{"★".repeat(f.rating)}{"☆".repeat(5 - f.rating)}</span>}
-                  <span class="when">{shortWhen(f.created_at)}</span>
-                </div>
-                <div class="fb-msg">{f.message}</div>
-                {f.agent_id && <div class="fb-agent">from: {f.agent_id}</div>}
-              </li>
-            )}</For>
-          </ul>
-        )}
-      </section>
-    </div>
-  );
-}

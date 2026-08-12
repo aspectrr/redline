@@ -96,16 +96,6 @@ export interface Violation {
   line: number;
 }
 
-export interface Feedback {
-  id: number;
-  tool_name: string | null;
-  message: string;
-  severity: string;
-  rating: number | null;
-  agent_id: string | null;
-  created_at: string;
-}
-
 export interface CategorizedChange {
   category: string;
   description: string;
@@ -154,7 +144,6 @@ export const api = {
     rule, pattern, patternType, direction, category, lessonId, beforeText, afterText,
   }),
   deletePattern: (patternId: number) => invoke<void>("delete_pattern", { patternId }),
-  listFeedback: () => invoke<Feedback[]>("list_feedback"),
   computeDiff: (old: string, newText: string, mode?: string) =>
     invoke<string>("compute_diff", { old, new: newText, mode }),
   analyzePair: (pairId: number) => invoke<DiffAnalysis | null>("analyze_pair", { pairId }),
